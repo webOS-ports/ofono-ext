@@ -44,6 +44,7 @@ struct ofono_watch_object {
 	guint netreg_watch_id;
 	guint netreg_status_watch_id;
 	guint gprs_watch_id;
+	guint gprs_settings_watch_id;
 };
 
 struct ofono_watch_closure {
@@ -453,13 +454,46 @@ static void ofono_watch_netreg_destroy(void *user_data)
 	self->netreg_watch_id = 0;
 }
 
+static void ofono_watch_gprs_settings_notify(struct ofono_gprs *gprs,
+			enum ofono_gprs_context_type type,
+			const struct ofono_gprs_primary_context *settings,
+			void *user_data)
+{
+	struct ofono_watch_object *self = OFONO_WATCH_OBJECT(user_data);
+
+	g_object_ref(self);
+	g_signal_emit(self, ofono_watch_signals
+			[SIGNAL_GPRS_SETTINGS_CHANGED], 0, type, settings);
+	g_object_unref(self);
+}
+
+static void ofono_watch_gprs_settings_destroy(void *user_data)
+{
+	struct ofono_watch_object *self = OFONO_WATCH_OBJECT(user_data);
+
+	self->gprs_settings_watch_id = 0;
+}
+
 static void ofono_watch_set_gprs(struct ofono_watch_object *self,
 						struct ofono_gprs *gprs)
 {
 	struct ofono_watch *watch = &self->pub;
 
 	if (watch->gprs != gprs) {
+		/* Gone with the atom where its destroy callback ran */
+		if (self->gprs_settings_watch_id &&
+				__ofono_gprs_remove_settings_watch)
+			__ofono_gprs_remove_settings_watch(watch->gprs,
+					self->gprs_settings_watch_id);
+		self->gprs_settings_watch_id = 0;
+
 		watch->gprs = gprs;
+
+		if (gprs && __ofono_gprs_add_settings_watch)
+			self->gprs_settings_watch_id =
+				__ofono_gprs_add_settings_watch(gprs,
+					ofono_watch_gprs_settings_notify, self,
+					ofono_watch_gprs_settings_destroy);
 
 		ofono_watch_signal_queue(self, SIGNAL_GPRS_CHANGED);
 		ofono_watch_emit_queued_signals(self);
