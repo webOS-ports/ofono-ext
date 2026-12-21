@@ -94,6 +94,15 @@ struct ofono_slot_manager_object {
 	OfonoSlotObject *mms_slot;
 	enum slot_sim_auto_select auto_data_sim;
 	gboolean auto_data_sim_done;
+	/*
+	 * How long auto-selection leaves the data SIM alone after the
+	 * chosen one went missing (microseconds, 0 for not at all), when
+	 * that happened (monotonic, 0 while it is there) and the timer
+	 * that looks again once the wait is over.
+	 */
+	gint64 auto_data_sim_delay;
+	gint64 data_sim_missing_since;
+	guint data_sim_wait_id;
 	guint init_countdown;
 	guint init_id;
 	char *default_voice_imsi;
@@ -121,6 +130,7 @@ struct ofono_slot_driver_reg {
 #define SM_CONFIG_FILE              "main.conf"
 #define SM_CONFIG_GROUP             "ModemManager"
 #define SM_CONFIG_KEY_AUTO_DATA_SIM "AutoSelectDataSim"
+#define SM_CONFIG_KEY_AUTO_DATA_SIM_DELAY "AutoSelectDataSimDelay"
 
 /* "ril" is used for historical reasons */
 #define SM_STORE                    "ril"
@@ -378,6 +388,58 @@ static inline void slot_manager_update_modem_paths_and_notify
 {
 	slot_manager_dbus_signal(mgr->dbus, extra |
 		slot_manager_update_modem_paths(mgr, FALSE));
+}
+
+static gboolean slot_manager_data_sim_wait_cb(gpointer user_data)
+{
+	OfonoSlotManagerObject *mgr = OFONO_SLOT_MANAGER_OBJECT(user_data);
+
+	mgr->data_sim_wait_id = 0;
+	DBG("Done waiting for the default data SIM");
+	slot_manager_update_modem_paths_and_notify(mgr,
+				SLOT_MANAGER_DBUS_SIGNAL_NONE);
+	slot_manager_emit_all_queued_signals(mgr);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Whether automatic selection is to leave the data SIM alone for now,
+ * because the chosen one is missing but only went a moment ago. An eSIM
+ * profile switch resets the card, which then is away for several
+ * seconds; picking another SIM meanwhile makes the modem register that
+ * one for data, and it has no service for most of a minute after.
+ */
+static gboolean slot_manager_wait_for_data_sim(OfonoSlotManagerObject *mgr,
+					gboolean missing)
+{
+	gint64 now, left;
+
+	if (!missing || mgr->auto_data_sim_delay <= 0) {
+		mgr->data_sim_missing_since = 0;
+		if (mgr->data_sim_wait_id) {
+			g_source_remove(mgr->data_sim_wait_id);
+			mgr->data_sim_wait_id = 0;
+		}
+		return FALSE;
+	}
+
+	now = g_get_monotonic_time();
+	if (!mgr->data_sim_missing_since) {
+		mgr->data_sim_missing_since = now;
+	}
+
+	left = mgr->data_sim_missing_since + mgr->auto_data_sim_delay - now;
+	if (left <= 0) {
+		return FALSE;
+	}
+
+	if (!mgr->data_sim_wait_id) {
+		DBG("Waiting %d ms for the default data SIM",
+				(int)(left / 1000));
+		mgr->data_sim_wait_id = g_timeout_add((guint)(left / 1000) + 1,
+				slot_manager_data_sim_wait_cb, mgr);
+	}
+	return TRUE;
 }
 
 static void slot_update_data_role(OfonoSlotObject *slot,
@@ -748,7 +810,11 @@ static enum slot_manager_dbus_signal slot_manager_update_modem_paths
 	}
 
 	/* Check if we need to auto-select data SIM (always or once) */
-	if (!slot && (mgr->auto_data_sim == SLOT_SIM_AUTO_SELECT_ON ||
+	if (slot_manager_wait_for_data_sim(mgr,
+			!slot && mgr->default_data_imsi != NULL)) {
+		DBG("Default data SIM %s is away, not choosing another yet",
+						mgr->default_data_imsi);
+	} else if (!slot && (mgr->auto_data_sim == SLOT_SIM_AUTO_SELECT_ON ||
 			(mgr->auto_data_sim == SLOT_SIM_AUTO_SELECT_ONCE &&
 				!mgr->auto_data_sim_done))) {
 		/*
@@ -980,6 +1046,9 @@ static void ofono_slot_manager_object_finalize(GObject* obj)
 	slot_manager_dbus_free(mgr->dbus);
 	if (mgr->init_id) {
 		g_source_remove(mgr->init_id);
+	}
+	if (mgr->data_sim_wait_id) {
+		g_source_remove(mgr->data_sim_wait_id);
 	}
 	if (mgr->errors) {
 		g_hash_table_destroy(mgr->errors);
@@ -1422,6 +1491,15 @@ static void ofono_slot_manager_object_init(OfonoSlotManagerObject *mgr)
 				ival == SLOT_SIM_AUTO_SELECT_ON ? "on":
 				"off");
 			mgr->auto_data_sim = ival;
+		}
+
+		/* Seconds; out of range or not a number: no waiting */
+		ival = g_key_file_get_integer(conf, SM_CONFIG_GROUP,
+				SM_CONFIG_KEY_AUTO_DATA_SIM_DELAY, NULL);
+		if (ival > 0 && ival <= 600) {
+			DBG("Waiting %d s for a missing data SIM", ival);
+			mgr->auto_data_sim_delay = (gint64)ival *
+							G_TIME_SPAN_SECOND;
 		}
 	}
 	g_key_file_free(conf);
