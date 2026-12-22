@@ -160,6 +160,22 @@ unsigned int __ofono_netreg_add_status_watch(struct ofono_netreg *netreg,
 gboolean __ofono_netreg_remove_status_watch(struct ofono_netreg *netreg,
 					unsigned int id);
 
+/* --- src/ofono.h: gprs context settings (LuneOS oFono 0198) ---
+ * Weak, so that this library still loads into an oFono without them; the
+ * gprs settings signal then never fires, as before.
+ */
+typedef void (*ofono_gprs_settings_notify_cb_t)(struct ofono_gprs *gprs,
+				enum ofono_gprs_context_type type,
+				const struct ofono_gprs_primary_context *settings,
+				void *data);
+
+unsigned int __ofono_gprs_add_settings_watch(struct ofono_gprs *gprs,
+				ofono_gprs_settings_notify_cb_t notify,
+				void *data, ofono_destroy_func destroy)
+				__attribute__((weak));
+gboolean __ofono_gprs_remove_settings_watch(struct ofono_gprs *gprs,
+				unsigned int id) __attribute__((weak));
+
 /* --- src/ofono.h: D-Bus helpers --- */
 void __ofono_dbus_pending_reply(DBusMessage **msg, DBusMessage *reply);
 DBusMessage *__ofono_error_access_denied(DBusMessage *msg);
